@@ -61,7 +61,7 @@ async fn source_status(state: &AppState) -> Result<SourceStatus, ApiError> {
 }
 
 /// The currency totals are in: the one set, or the one most accounts are in.
-fn home_currency(state: &AppState, accounts: &[ledger::Account]) -> String {
+pub(super) fn home_currency(state: &AppState, accounts: &[ledger::Account]) -> String {
     if let Some(currency) = &state.money_currency {
         return currency.clone();
     }

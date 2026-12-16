@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -275,20 +275,18 @@ impl<'a> Kept<'a> {
     /// Net worth a day at a time, from the first balance kept to today. A
     /// day with no balance for an account takes the last one before it.
     fn series(&self) -> Vec<Point> {
-        let Some(first) = self.by_account.values().filter_map(|days| days.first()).map(|(day, _)| *day).min() else {
+        let Some(first) = self.first_day() else {
             return Vec::new();
         };
         first
             .iter_days()
             .take_while(|day| *day <= self.today)
-            .map(|day| Point { day, worth_minor: self.by_account.keys().filter_map(|account| self.on(account, day)).sum() })
+            .map(|day| Point { day, worth_minor: self.worth_on(day) })
             .collect()
     }
 
     /// How net worth moved over the last month, or since the first day
-    /// kept when that is nearer. An account first seen since then is left
-    /// out of it: lyfe learning of money is not money arriving. One closed
-    /// since is not: what was in it left.
+    /// kept when that is nearer.
     fn change(&self, daily: &[Point]) -> Option<Change> {
         let latest = daily.last()?;
         let wanted = latest.day - chrono::Duration::days(CHANGE_OVER_DAYS);
@@ -296,14 +294,58 @@ impl<'a> Kept<'a> {
         if from.day >= latest.day {
             return None;
         }
-        let minor = self
-            .by_account
-            .iter()
-            .filter(|(_, days)| days.first().is_some_and(|(first, _)| *first <= from.day))
-            .map(|(account, _)| self.on(account, latest.day).unwrap_or(0) - self.on(account, from.day).unwrap_or(0))
-            .sum();
-        Some(Change { since: from.day, minor })
+        Some(Change { since: from.day, minor: self.moved(from.day, latest.day) })
     }
+
+    /// How net worth moved from one day to a later one. An account first
+    /// seen since the first is left out of it: lyfe learning of money is
+    /// not money arriving. One closed since is not: what was in it left.
+    fn moved(&self, from: NaiveDate, to: NaiveDate) -> i64 {
+        self.by_account
+            .iter()
+            .filter(|(_, days)| days.first().is_some_and(|(first, _)| *first <= from))
+            .map(|(account, _)| self.on(account, to).unwrap_or(0) - self.on(account, from).unwrap_or(0))
+            .sum()
+    }
+
+    /// Net worth on one day: every account kept by then.
+    fn worth_on(&self, day: NaiveDate) -> i64 {
+        self.by_account.keys().filter_map(|account| self.on(account, day)).sum()
+    }
+
+    fn first_day(&self) -> Option<NaiveDate> {
+        self.by_account.values().filter_map(|days| days.first()).map(|(day, _)| *day).min()
+    }
+}
+
+/// Net worth on its day of record, which is what a goal on it reads: the
+/// last day of the month last ended, not today's swing (ADR 0010).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct MonthEnd {
+    /// The last day of the month last ended; or, while no month has ended
+    /// since lyfe began keeping net worth, that first day.
+    pub on: NaiveDate,
+    pub worth_minor: i64,
+    /// How it moved since the month before ended, over the accounts kept
+    /// on both days. Missing while that day is before the first one kept.
+    pub change_minor: Option<i64>,
+}
+
+/// Net worth on the last day of the month last ended, as of `today`.
+/// Missing while no balance has been kept.
+pub fn month_end(balances: &[Balance], listed: &HashSet<Uuid>, currency: &str, today: NaiveDate) -> Option<MonthEnd> {
+    let kept = Kept::new(balances, listed, currency, today);
+    let first = kept.first_day()?;
+    let last_ended = today.with_day(1).and_then(|day| day.pred_opt()).expect("a month ended before this one");
+    if first > last_ended {
+        return Some(MonthEnd { on: first, worth_minor: kept.worth_on(first), change_minor: None });
+    }
+    let ended_before = last_ended.with_day(1).and_then(|day| day.pred_opt()).expect("a month ended before that one");
+    Some(MonthEnd {
+        on: last_ended,
+        worth_minor: kept.worth_on(last_ended),
+        change_minor: (ended_before >= first).then(|| kept.moved(ended_before, last_ended)),
+    })
 }
 
 /// Net worth a day at a time, from the first balance kept to today. An
@@ -579,6 +621,42 @@ mod tests {
             balances: &balances[49..],
         });
         assert_eq!((one.series.len(), one.change), (1, None));
+    }
+
+    #[test]
+    fn a_goal_reads_the_month_last_ended_and_how_it_moved_over_it() {
+        let listed = HashSet::from([Uuid::from_u128(1), Uuid::from_u128(2)]);
+        let balances = [
+            kept(1, "2026-09-20", 100_000),
+            kept(1, "2026-09-30", 110_000),
+            kept(1, "2026-10-15", 150_000),
+            // Nothing kept on 31 October: the 15th stands for it.
+            kept(1, "2026-11-02", 170_000),
+            // A brokerage first seen in October counts in its month-end and
+            // is no part of how it moved: lyfe learning of it is not money arriving.
+            kept(2, "2026-10-20", 500_000),
+            kept(2, "2026-11-10", 520_000),
+        ];
+        let end = month_end(&balances, &listed, "CAD", day("2026-11-17")).unwrap();
+        assert_eq!(end, MonthEnd { on: day("2026-10-31"), worth_minor: 650_000, change_minor: Some(40_000) });
+        // Today's swing is not read: the figure holds until November ends.
+        assert_eq!(month_end(&balances, &listed, "CAD", day("2026-11-30")).unwrap().on, day("2026-10-31"));
+        let december = month_end(&balances, &listed, "CAD", day("2026-12-01")).unwrap();
+        assert_eq!(december, MonthEnd { on: day("2026-11-30"), worth_minor: 690_000, change_minor: Some(40_000) });
+        // A month whose month before began before the first day kept has no change.
+        let first = month_end(&balances, &listed, "CAD", day("2026-10-05")).unwrap();
+        assert_eq!(first, MonthEnd { on: day("2026-09-30"), worth_minor: 110_000, change_minor: None });
+    }
+
+    #[test]
+    fn before_a_month_has_ended_a_goal_reads_the_first_day_kept() {
+        let listed = HashSet::from([Uuid::from_u128(1)]);
+        let balances = [kept(1, "2026-11-24", 300_000), kept(1, "2026-11-25", 310_000)];
+        let end = month_end(&balances, &listed, "CAD", day("2026-11-25")).unwrap();
+        assert_eq!(end, MonthEnd { on: day("2026-11-24"), worth_minor: 300_000, change_minor: None });
+        // Nothing kept, or nothing in the currency totals are in: no reading.
+        assert_eq!(month_end(&[], &listed, "CAD", day("2026-11-25")), None);
+        assert_eq!(month_end(&balances, &listed, "USD", day("2026-11-25")), None);
     }
 
     #[test]

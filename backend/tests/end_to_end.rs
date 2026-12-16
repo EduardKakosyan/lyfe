@@ -1569,7 +1569,7 @@ async fn a_study_goal_moves_as_sessions_on_its_subject_are_timed(pool: PgPool) {
     let h = harness(pool).await;
     let token = h.signed_in().await;
     let (_, before) = h.get("/v1/home", Some(&token)).await;
-    assert_eq!(before["goals"], json!({"limit": 3, "goals": []}));
+    assert_eq!(before["goals"], json!({"limit": 3, "goals": [], "net_worth": null}));
 
     // Eighty hours on one subject by 4 January.
     let home = h
@@ -4529,6 +4529,73 @@ async fn net_worth_is_kept_once_a_day_and_drawn_from_what_was_kept(pool: PgPool)
     // in chequing and 50 less owed. The brokerage connected today is where
     // the line steps up, and no part of the change.
     assert_eq!(worth["change"], json!({"since": "2026-11-14", "minor": 55000}));
+}
+
+#[sqlx::test(migrator = "lyfe_server::db::MIGRATOR")]
+async fn a_net_worth_goal_reads_the_month_last_ended_with_what_was_kept_beside_it(pool: PgPool) {
+    let (h, bridge) = banked(pool).await;
+    let token = h.signed_in().await;
+    let uri = format!("/v1/goals/{}", goal_id(1));
+    let asked = json!({"title": "Twenty-five thousand", "reading": "net_worth", "target_value": 2500000, "due_on": "2027-10-31"});
+    // No balance kept yet: nothing for a goal to start from.
+    let (status, body) = h.put(&uri, Some(&token), asked.clone()).await;
+    assert_eq!((status, &body["detail"]), (StatusCode::BAD_REQUEST, &json!("lyfe has no reading of that yet")));
+
+    // Chequing from the end of September; a brokerage from 20 October.
+    let brokerage = |balance: &str| {
+        with_holdings(
+            bank_account("ACT-3", "Brokerage", balance, vec![]),
+            json!([holding("H1", "WRLD", "Whole World Equity Fund", "200", balance, "9000.00")]),
+        )
+    };
+    bridge_answers(&bridge, bridge_answer(vec![bank_account("ACT-1", "Chequing", "1000.00", vec![])], json!([]))).await;
+    h.import_at(at("2026-09-30T15:00:00Z")).await.unwrap();
+    let both = |chequing: &str, invested: &str, entries: Vec<Value>| {
+        bridge_answer(vec![bank_account("ACT-1", "Chequing", chequing, entries), brokerage(invested)], json!([]))
+    };
+    bridge_answers(&bridge, both("2000.00", "10000.00", vec![])).await;
+    h.import_at(at("2026-10-20T15:00:00Z")).await.unwrap();
+    bridge_answers(&bridge, both("2800.00", "10300.00", vec![])).await;
+    h.import_at(at("2026-10-31T15:00:00Z")).await.unwrap();
+    // October: 3,000 came in and 1,200 went out.
+    let entries = vec![
+        posted("T1", "2026-10-01", "-900.00", "Landlord"),
+        posted("T2", "2026-10-10", "-300.00", "Corner Grocer"),
+        posted("T3", "2026-10-15", "3000.00", "Employer"),
+        posted("T4", "2026-11-01", "-900.00", "Landlord"),
+    ];
+    bridge_answers(&bridge, both("1900.00", "10500.00", entries)).await;
+    h.import().await;
+
+    // Read on 31 October, not today: 2,800 and 10,300. Over October the
+    // chequing account rose 1,800; the brokerage, first seen in October, is
+    // no part of that. 1,800 of it was kept.
+    let home = h.set_goal(&token, 1, asked).await;
+    assert_eq!(
+        home["goals"]["net_worth"],
+        json!({"currency": "CAD", "on": "2026-10-31", "worth_minor": 1310000, "change_minor": 180000, "kept_minor": 180000})
+    );
+    let goal = goal_in(&home, 1);
+    assert_eq!((&goal["shape"], &goal["reading"], &goal["moved_by"]), (&json!("reach"), &json!("net_worth"), &json!("money")));
+    assert_eq!((&goal["start_on"], &goal["start_value"]), (&json!("2026-11-17"), &json!(1310000.0)));
+    let standing = &goal["standing"];
+    assert_eq!((&standing["on"], &standing["current"], &standing["ahead_by"]), (&json!("2026-10-31"), &json!(1310000.0), &json!(0.0)));
+
+    // Once November has ended the goal reads its last day, still from the
+    // balances kept on the 17th: 1,900 and 10,500. November's 900 went out
+    // and nothing came in.
+    let december = harness_at(h.state.pool.clone(), "2026-12-02T15:00:00Z", true).await;
+    let (_, home) = december.get("/v1/home", Some(&token)).await;
+    assert_eq!(
+        home["goals"]["net_worth"],
+        json!({"currency": "CAD", "on": "2026-11-30", "worth_minor": 1240000, "change_minor": -70000, "kept_minor": -90000})
+    );
+    let standing = &goal_in(&home, 1)["standing"];
+    assert_eq!((&standing["on"], &standing["current"]), (&json!("2026-11-30"), &json!(1240000.0)));
+    // 13 days of 348 along the line from 13,100 to 25,000.
+    let pace = 1310000.0 + 1190000.0 * 13.0 / 348.0;
+    assert!((standing["pace_value"].as_f64().unwrap() - pace).abs() < 0.01, "{standing}");
+    assert!((standing["ahead_by"].as_f64().unwrap() - (1240000.0 - pace)).abs() < 0.01, "{standing}");
 }
 
 #[sqlx::test(migrator = "lyfe_server::db::MIGRATOR")]

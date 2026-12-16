@@ -152,7 +152,7 @@ One thing an investment account is in: a fund or a share, with how many of it, w
 _Avoid_: Position, stock (for a holding), asset, ticker (that is only its symbol)
 
 **Net worth**:
-Every account added up: what is in the bank and what is invested, less what is owed. Kept once a day from the day lyfe began keeping it, which is as far back as its line goes.
+Every account added up: what is in the bank and what is invested, less what is owed. Kept once a day from the day lyfe began keeping it, which is as far back as its line goes. A goal on it reads the last day of the month last ended, with what was kept that month beside it.
 _Avoid_: Balance (that is one account's), wealth, total assets
 
 **Whole month**:

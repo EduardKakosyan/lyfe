@@ -4,7 +4,7 @@
     /// The goal screens with made-up goals, for looking at each state. A
     /// debug build shows it when launched with LYFE_DEBUG_GOALS set to
     /// `list`, `empty`, `detail`, `behind`, `parked`, `exam`, `ready`,
-    /// `passed`, `change`, `examchange` or `new`.
+    /// `passed`, `change`, `examchange`, `new`, `worth` or `worthfirst`.
     public struct GoalsGallery: View {
         var screen: String
 
@@ -62,10 +62,39 @@
             return exam
         }
 
+        /// Net worth read at the end of October, 59 days along a line from
+        /// 10,000 to 22,000.
+        static let worthGoal: Goal = {
+            var made = Self.goal(
+                7, "Twenty-two thousand", .netWorth, start: 1_000_000, target: 2_200_000, current: 1_150_000,
+                pace: 1_196_667, movedBy: "money", due: CalendarDay(year: 2027, month: 9, day: 26))
+            made.startOn = CalendarDay(year: 2026, month: 9, day: 30)
+            made.standing?.on = CalendarDay(year: 2026, month: 10, day: 31)
+            made.standing?.neededPerWeek = 1_050_000 / 47.6
+            made.standing?.pacePerWeek = 1_200_000 / 51.4
+            return made
+        }()
+
+        /// An exam waiting its turn.
+        static let parkedExam: Goal = {
+            var made = exam(scores: [640, 705, 745])
+            made.status = .parked
+            return made
+        }()
+
+        static let monthEnd = NetWorthReading(
+            currency: "CAD", on: CalendarDay(year: 2026, month: 10, day: 31), worthMinor: 1_150_000, changeMinor: 90_000,
+            keptMinor: 70_000)
+
+        static let firstDay = NetWorthReading(
+            currency: "CAD", on: CalendarDay(year: 2026, month: 11, day: 20), worthMinor: 1_150_000, changeMinor: nil,
+            keptMinor: nil)
+
         static let goals = GoalsView(
             limit: 3,
             goals: [
-                exam(scores: [640, 705, 745]),
+                worthGoal,
+                parkedExam,
                 goal(
                     1, "Cloud certification hours", .studyMinutes, start: 0, target: 4800, current: 2850, pace: 2700,
                     movedBy: "study", due: CalendarDay(year: 2027, month: 1, day: 4), subject: "Cloud certification"),
@@ -81,7 +110,8 @@
                 goal(
                     5, "Two-minute hold", .breathHold, start: 95, target: 120, current: 132, pace: 120, status: .reached,
                     movedBy: "breath", due: CalendarDay(year: 2026, month: 11, day: 1)),
-            ])
+            ],
+            netWorth: monthEnd)
 
         public var body: some View {
             Group {
@@ -100,15 +130,22 @@
                         existing: Self.exam(scores: [640]), home: nil, weightUnit: "kg",
                         subjects: ["System design", "Cloud certification"], today: Self.today, onSave: { _ in nil },
                         onClose: {})
+                case "worth", "worthfirst":
+                    GoalDetailView(
+                        goal: Self.worthGoal,
+                        goals: GoalsView(
+                            limit: 3, goals: Self.goals.goals, netWorth: screen == "worth" ? Self.monthEnd : Self.firstDay),
+                        home: nil, weightUnit: "kg", today: Self.today, onChange: {}, onStatus: { _, _ in nil },
+                        onBack: {})
                 case "detail", "behind", "parked":
-                    let goal = Self.goals.goals[screen == "detail" ? 1 : screen == "behind" ? 2 : 4]
+                    let goal = Self.goals.goals[screen == "detail" ? 2 : screen == "behind" ? 3 : 5]
                     GoalDetailView(
                         goal: goal, goals: Self.goals, home: nil, weightUnit: "kg", today: Self.today, onChange: {},
                         onStatus: { _, _ in nil },
                         onBack: {})
                 case "change", "new":
                     GoalEditorView(
-                        existing: screen == "change" ? Self.goals.goals[2] : nil, home: nil, weightUnit: "kg",
+                        existing: screen == "change" ? Self.goals.goals[3] : nil, home: nil, weightUnit: "kg",
                         subjects: ["System design", "Cloud certification"], today: Self.today, onSave: { _ in nil },
                         onClose: {})
                 default:

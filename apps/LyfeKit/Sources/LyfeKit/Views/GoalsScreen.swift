@@ -25,7 +25,7 @@ struct GoalsScreen: View {
                     PosterRule()
                     if goals.goals.isEmpty {
                         Text(
-                            "A goal is a figure lyfe already reads, and a date: a breath hold, the weight trend, body fat, or hours of study. \(goals.limit) can be active at once."
+                            "A goal is a figure lyfe already reads, and a date: a breath hold, the weight trend, body fat, net worth, or hours of study. \(goals.limit) can be active at once."
                         )
                         .posterLabel()
                         .fixedSize(horizontal: false, vertical: true)
@@ -36,7 +36,7 @@ struct GoalsScreen: View {
                         Button {
                             onOpen(goal.id)
                         } label: {
-                            GoalBand(goal: goal, home: home, weightUnit: weightUnit)
+                            GoalBand(goal: goal, home: home, weightUnit: weightUnit, worth: goals.netWorth)
                         }
                         .buttonStyle(.plain)
                         PosterRule()
@@ -62,11 +62,13 @@ struct GoalsScreen: View {
     }
 }
 
-/// The colours a goal is shown in: those of the routine that moves it.
+/// The colours a goal is shown in: those of the routine that moves it, and
+/// for net worth those of money on Home.
 func goalColours(_ goal: Goal) -> (back: Color, front: Color) {
     switch goal.movedBy {
     case "study": (Poster.green, Poster.ink)
     case "breath": (Poster.blue, Poster.paper)
+    case "money": (Poster.ink, Poster.paper)
     default: (Poster.red, Poster.ink)
     }
 }
@@ -75,6 +77,7 @@ struct GoalBand: View {
     let goal: Goal
     let home: HomeSnapshot?
     let weightUnit: String
+    var worth: NetWorthReading? = nil
 
     var body: some View {
         let colours = goalColours(goal)
@@ -111,7 +114,7 @@ struct GoalBand: View {
                 }
                 GoalTrack(goal: goal)
             }
-            Text(GoalText.movedBy(goal, home: home)).posterLabel().opacity(0.75)
+            Text(GoalText.movedBy(goal, home: home, worth: worth)).posterLabel().opacity(0.75)
         }
         .padding(.horizontal, Poster.margin)
         .padding(.vertical, 14)
@@ -239,13 +242,14 @@ struct GoalDetailView: View {
                                 .minimumScaleFactor(0.5)
                                 .padding(.vertical, 4)
                             HStack {
-                                Text(GoalText.unit(goal.reading, weightUnit: weightUnit) + " · now").posterLabel()
+                                Text(readOn).posterLabel()
                                 Spacer()
                                 Text(GoalText.pace(goal, weightUnit: weightUnit)).posterLabel()
                             }
                             GoalTrack(goal: goal).padding(.top, 6)
                         }
-                        Text(GoalText.movedBy(goal, home: home)).posterLabel().opacity(0.75).padding(.bottom, 14)
+                        Text(GoalText.movedBy(goal, home: home, worth: goals.netWorth)).posterLabel().opacity(0.75)
+                            .padding(.bottom, 14)
                     }
                     .padding(.horizontal, Poster.margin)
                     .foregroundStyle(colours.front)
@@ -294,19 +298,35 @@ struct GoalDetailView: View {
         }
     }
 
+    /// Under the giant figure: its unit and when it was read.
+    private var readOn: String {
+        if goal.reading == .netWorth, let reading = goals.netWorth { return GoalText.readOn(reading) }
+        return GoalText.unit(goal.reading, weightUnit: weightUnit) + " · now"
+    }
+
     @ViewBuilder private var rows: some View {
         let unit = weightUnit
         let started = "\(GoalText.figure(goal.startValue, goal.reading, weightUnit: unit)) on \(GoalText.date(goal.startOn))"
+        let worth = goal.reading == .netWorth ? goals.netWorth : nil
         StripRow(left: "Started", right: started)
         PosterRule(thickness: 2)
         StripRow(left: "Figure", right: GoalText.aim(goal, weightUnit: unit))
         PosterRule(thickness: 2)
         if let standing = goal.standing, !standing.reached {
-            StripRow(left: "The line today", right: GoalText.figure(standing.paceValue, goal.reading, weightUnit: unit))
+            let on = worth != nil ? standing.on.map { "The line on \(GoalText.date($0))" } : nil
+            StripRow(left: on ?? "The line today", right: GoalText.figure(standing.paceValue, goal.reading, weightUnit: unit))
             PosterRule(thickness: 2)
         }
         if let needed = GoalText.needed(goal, weightUnit: unit) {
             StripRow(left: "Needed", right: needed)
+            PosterRule(thickness: 2)
+        }
+        if let worth {
+            if let month = GoalText.overTheMonth(worth) {
+                StripRow(left: month.left, right: month.right)
+                PosterRule(thickness: 2)
+            }
+            StripRow(left: "Read next", right: GoalText.nextReading(today: today))
             PosterRule(thickness: 2)
         }
         StripRow(
@@ -470,15 +490,17 @@ struct GoalEditorView: View {
                             .font(.system(size: 22, weight: .heavy))
                             .monospacedDigit()
                             .multilineTextAlignment(.trailing)
-                            .frame(width: 110)
+                            .frame(width: reading == .netWorth ? 150 : 110)
                             #if os(iOS)
-                                .keyboardType(reading == .breathHold ? .numbersAndPunctuation : .decimalPad)
+                                .keyboardType(
+                                    reading == .breathHold || reading == .netWorth ? .numbersAndPunctuation : .decimalPad)
                             #endif
                             .padding(.horizontal, 6)
                             .padding(.vertical, 5)
                             .overlay(Rectangle().strokeBorder(Poster.ink, lineWidth: 2.5))
                             .accessibilityLabel("The figure")
-                        Text(GoalText.unit(reading, weightUnit: weightUnit)).posterLabel().lineLimit(1).fixedSize()
+                        Text(GoalText.unit(reading, weightUnit: weightUnit, currency: home?.goals?.netWorth?.currency ?? ""))
+                            .posterLabel().lineLimit(1).fixedSize()
                     }
                     .padding(.horizontal, Poster.margin)
                     .padding(.vertical, 12)
@@ -511,11 +533,7 @@ struct GoalEditorView: View {
                         Text("\(home?.goals?.limit ?? 3) goals are active, so this one starts parked.").posterLabel()
                             .padding(Poster.margin)
                     }
-                    Text(
-                        reading == .exam
-                            ? "An exam has no line to keep to: practice says whether you are ready. lyfe never moves the date."
-                            : "It starts from where lyfe reads it today, and the line runs straight from there to the figure on the date. lyfe never moves the date."
-                    )
+                    Text(GoalEditorView.explanation(reading))
                         .posterLabel().opacity(0.7)
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(Poster.margin)
@@ -566,6 +584,8 @@ struct GoalEditorView: View {
             return home?.progress?.tapes.max(by: { $0.day < $1.day }).map { String(format: "Now %.1f%%", $0.value) }
         case .studyMinutes:
             return "From today"
+        case .netWorth:
+            return home?.goals?.netWorth.map { "\(MoneyText.whole($0.worthMinor)) \($0.currency) on \(GoalText.date($0.on))" }
         case .exam:
             return "A result to get"
         }
@@ -577,7 +597,19 @@ struct GoalEditorView: View {
         case .weight: weightUnit == "kg" ? "78.0" : "172.0"
         case .bodyFat: "17.0"
         case .studyMinutes: "80"
+        case .netWorth: "100,000"
         case .exam: "720"
+        }
+    }
+
+    nonisolated static func explanation(_ reading: GoalReading) -> String {
+        switch reading {
+        case .exam:
+            "An exam has no line to keep to: practice says whether you are ready. lyfe never moves the date."
+        case .netWorth:
+"It starts from net worth as last read, at the end of the month last ended or on the first day kept, and is read again at the end of each month, beside what was kept of what came in. lyfe never moves the date."
+        default:
+            "It starts from where lyfe reads it today, and the line runs straight from there to the figure on the date. lyfe never moves the date."
         }
     }
 }

@@ -6,19 +6,67 @@ public struct GoalsView: Codable, Equatable, Sendable {
     /// Goals that can be active at once.
     public var limit: Int
     public var goals: [Goal]
+    /// Where net worth stands for a goal on it, set or to be set. Missing
+    /// while no balance has been kept, and in answers from before.
+    public var netWorth: NetWorthReading?
 
     public var active: [Goal] { goals.filter { $0.status == .active } }
     public var parked: [Goal] { goals.filter { $0.status == .parked } }
     public var ended: [Goal] { goals.filter { $0.status == .reached || $0.status == .dropped } }
+
+    public init(limit: Int, goals: [Goal], netWorth: NetWorthReading? = nil) {
+        self.limit = limit
+        self.goals = goals
+        self.netWorth = netWorth
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case limit, goals, netWorth
+    }
+
+    /// A goal on a reading this app does not know is left out, rather than
+    /// losing Home: a newer backend can offer readings an older app lacks.
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        limit = try values.decode(Int.self, forKey: .limit)
+        goals = try values.decode([Lenient<Goal>].self, forKey: .goals).compactMap(\.value)
+        netWorth = try values.decodeIfPresent(NetWorthReading.self, forKey: .netWorth)
+    }
+}
+
+/// One element of a list, or nothing when it cannot be read.
+struct Lenient<Element: Decodable>: Decodable {
+    let value: Element?
+
+    init(from decoder: any Decoder) throws {
+        value = try? Element(from: decoder)
+    }
+}
+
+/// Net worth as a goal reads it: on the last day of the month last ended,
+/// or on the first day kept while no month has ended since, with how it
+/// moved over that month and what was kept of what came in.
+public struct NetWorthReading: Codable, Equatable, Sendable {
+    /// The currency money's totals are in, which the figures are in.
+    public var currency: String
+    public var on: CalendarDay
+    public var worthMinor: Int
+    /// Missing while the month before ended before the first day kept.
+    public var changeMinor: Int?
+    /// What came in less what was spent that month, where lyfe holds it
+    /// whole. Missing for a first day that is no month's end.
+    public var keptMinor: Int?
 }
 
 /// What a goal reads. Its figures are in the reading's own unit: seconds,
-/// grams, percent or minutes.
+/// grams, percent, minutes, or minor units of money's currency.
 public enum GoalReading: String, Codable, Sendable, CaseIterable {
     case breathHold = "breath_hold"
     case weight
     case bodyFat = "body_fat"
     case studyMinutes = "study_minutes"
+    /// Net worth on the last day of the month last ended.
+    case netWorth = "net_worth"
     /// An exam: its practice scores, and in the end its result.
     case exam
 }
@@ -46,7 +94,8 @@ public struct Goal: Codable, Equatable, Sendable, Identifiable {
     public var note: String?
     /// Days from today to the date; below zero once past it.
     public var daysLeft: Int
-    /// The routine that moves it: `study`, `breath` or `gym_and_food`.
+    /// The routine that moves it: `study`, `breath`, `gym_and_food`, or
+    /// `money` for what is kept of what comes in.
     public var movedBy: String
     /// Missing while lyfe has no reading for it, and for an exam.
     public var standing: Standing?
@@ -55,10 +104,13 @@ public struct Goal: Codable, Equatable, Sendable, Identifiable {
     public var exam: ExamView?
 
     public struct Standing: Codable, Equatable, Sendable {
+        /// The day it is worked out on: today, or for net worth the day the
+        /// reading is of. Missing in answers from before.
+        public var on: CalendarDay?
         public var current: Double
         /// The share of the way from start to figure, 0 to 1.
         public var progress: Double
-        /// Where the straight line from start to figure stands today.
+        /// Where the straight line from start to figure stands on `on`.
         public var paceValue: Double
         /// How far ahead of the line; below zero is behind.
         public var aheadBy: Double
@@ -236,17 +288,20 @@ public enum GoalText {
         case .weight: "Weight"
         case .bodyFat: "Body fat"
         case .studyMinutes: "Study hours"
+        case .netWorth: "Net worth"
         case .exam: "Exam"
         }
     }
 
-    /// The unit a figure is typed in.
-    public static func unit(_ reading: GoalReading, weightUnit: String) -> String {
+    /// The unit a figure is typed in. Net worth's is the currency money's
+    /// totals are in.
+    public static func unit(_ reading: GoalReading, weightUnit: String, currency: String = "") -> String {
         switch reading {
         case .breathHold: "m:ss"
         case .weight: weightUnit
         case .bodyFat: "%"
         case .studyMinutes: "hours"
+        case .netWorth: currency
         case .exam: "points"
         }
     }
@@ -265,6 +320,8 @@ public enum GoalText {
         case .studyMinutes:
             let hours = value / 60
             return hours >= 100 ? "\(Int(hours.rounded())) h" : String(format: "%.1f h", hours)
+        case .netWorth:
+            return MoneyText.whole(Int(value.rounded()))
         case .exam:
             return "\(Int(value.rounded()))"
         }
@@ -277,14 +334,21 @@ public enum GoalText {
         case .weight: String(format: "%.1f", value / grams(per: weightUnit))
         case .bodyFat: String(format: "%.1f", value)
         case .studyMinutes: String(format: "%.1f", value / 60)
+        case .netWorth: MoneyText.whole(Int(value.rounded()))
         case .exam: "\(Int(value.rounded()))"
         }
     }
 
     /// Reads a figure the owner typed into the reading's own unit: "3:00"
-    /// or "180" for a hold, a weight in the owner's unit, a percentage, or
-    /// hours of study. Nil when it is not a figure.
+    /// or "180" for a hold, a weight in the owner's unit, a percentage,
+    /// hours of study, or a whole amount of money ("250,000", or below
+    /// zero for owing). Nil when it is not a figure.
     public static func parse(_ text: String, _ reading: GoalReading, weightUnit: String) -> Double? {
+        if reading == .netWorth {
+            let digits = text.filter { !$0.isWhitespace && $0 != "," }.replacingOccurrences(of: "−", with: "-")
+            guard let amount = Double(digits), amount.isFinite, abs(amount) < 1e12 else { return nil }
+            return (amount * 100).rounded()
+        }
         let trimmed = text.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")
         if reading == .breathHold, trimmed.contains(":") {
             let parts = trimmed.split(separator: ":", omittingEmptySubsequences: false)
@@ -298,6 +362,7 @@ public enum GoalText {
         case .weight: return number * grams(per: weightUnit)
         case .bodyFat: return number
         case .studyMinutes: return number * 60
+        case .netWorth: return (number * 100).rounded()
         case .exam: return number.rounded()
         }
     }
@@ -318,16 +383,24 @@ public enum GoalText {
         case .weight: 50
         case .bodyFat: 0.05
         case .studyMinutes: 1
+        // Under one whole unit, which shows as 0.
+        case .netWorth: 50
         case .exam: 1
         }
     }
 
-    /// What would now be needed each week, in a line.
+    /// Weeks in an average month.
+    static let weeksAMonth = 365.25 / 12 / 7
+
+    /// What would now be needed each week, in a line; for net worth, which
+    /// moves a month at a time, each month.
     public static func needed(_ goal: Goal, weightUnit: String) -> String? {
         guard let standing = goal.standing, let needed = standing.neededPerWeek else { return nil }
-        let rate = figure(needed, goal.reading, weightUnit: weightUnit)
-        let usual = figure(standing.pacePerWeek, goal.reading, weightUnit: weightUnit)
-        return "\(rate) a week from now · the line asks \(usual)"
+        let monthly = goal.reading == .netWorth
+        let scale = monthly ? weeksAMonth : 1
+        let rate = figure(needed * scale, goal.reading, weightUnit: weightUnit)
+        let usual = figure(standing.pacePerWeek * scale, goal.reading, weightUnit: weightUnit)
+        return "\(rate) a \(monthly ? "month" : "week") from now · the line asks \(usual)"
     }
 
     /// "3:00 by 1 Jun 2027"; for an exam, the day it is sat.
@@ -365,8 +438,9 @@ public enum GoalText {
         return "\(day.day) \(months[max(0, min(11, day.month - 1))]) \(day.year)"
     }
 
-    /// The routine that moves a goal, as the screens say it.
-    public static func movedBy(_ goal: Goal, home: HomeSnapshot?) -> String {
+    /// The routine that moves a goal, as the screens say it. Net worth's is
+    /// read from `worth`, or from Home's goals when that is not given.
+    public static func movedBy(_ goal: Goal, home: HomeSnapshot?, worth: NetWorthReading? = nil) -> String {
         switch goal.movedBy {
         case "study":
             let week = home?.study.map { " · \($0.done) of \($0.target) this week" } ?? ""
@@ -374,9 +448,51 @@ public enum GoalText {
         case "breath":
             let week = home?.breath.map { " · \($0.done) of \($0.target) this week" } ?? ""
             return "Moved by breath training\(week)"
+        case "money":
+            let kept = (worth ?? home?.goals?.netWorth).flatMap(keptLine).map { " · \($0)" } ?? ""
+            return "Moved by what is kept\(kept)"
         default:
             return "Moved by the gym and food"
         }
+    }
+
+    /// "1,800 kept in October", or nil while the month cannot be told.
+    static func keptLine(_ reading: NetWorthReading) -> String? {
+        reading.keptMinor.map { "\(MoneyText.whole($0)) kept in \(monthName(reading.on))" }
+    }
+
+    static func monthName(_ day: CalendarDay) -> String {
+        MoneyText.long(String(format: "%04d-%02d", day.year, day.month)).split(separator: " ").first.map {
+            $0.capitalized
+        } ?? ""
+    }
+
+    /// Under net worth's giant figure: the day it was read on. "CAD · end of
+    /// October"; before a month has ended, "CAD · first kept 24 NOV".
+    public static func readOn(_ reading: NetWorthReading) -> String {
+        let monthEnd = reading.on.adding(days: 1).day == 1
+        let when = monthEnd ? "end of \(monthName(reading.on))" : "first kept \(reading.on.shortLabel)"
+        return "\(reading.currency) · \(when)"
+    }
+
+    /// How net worth moved over the month it was read at the end of, and
+    /// the part of that the owner put in: "+2,300 · kept 1,800 · the rest
+    /// +500". Nil before a month has ended.
+    public static func overTheMonth(_ reading: NetWorthReading) -> (left: String, right: String)? {
+        guard reading.on.adding(days: 1).day == 1, reading.changeMinor != nil || reading.keptMinor != nil else { return nil }
+        func signed(_ minor: Int) -> String { minor > 0 ? "+" + MoneyText.whole(minor) : MoneyText.whole(minor) }
+        var parts: [String] = []
+        if let change = reading.changeMinor { parts.append(signed(change)) }
+        if let kept = reading.keptMinor { parts.append("kept \(signed(kept))") }
+        if let change = reading.changeMinor, let kept = reading.keptMinor { parts.append("the rest \(signed(change - kept))") }
+        return ("Over \(monthName(reading.on))", parts.joined(separator: " · "))
+    }
+
+    /// When net worth is read again: the last day of this month.
+    public static func nextReading(today: CalendarDay) -> String {
+        var day = today
+        while day.adding(days: 1).month == today.month { day = day.adding(days: 1) }
+        return date(day)
     }
 
     /// The left side of the Goals heading: "2 active · 1 parked".

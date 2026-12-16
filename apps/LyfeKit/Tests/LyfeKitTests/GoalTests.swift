@@ -265,3 +265,94 @@ extension Fixture {
         #expect((exam["domains"] as? [[String: Any]])?.first?["weight_pct"] as? Int == 30)
     }
 }
+
+@Suite struct NetWorthGoalTests {
+    static let reading = """
+        {"currency": "CAD", "on": "2026-10-31", "worth_minor": 1310000, "change_minor": 180000, "kept_minor": 150000}
+        """
+
+    static func worthGoal() -> String {
+        """
+        {"id": "00000000-0000-4000-c000-000000000007", "title": "Twenty-five thousand", "shape": "reach",
+         "reading": "net_worth", "subject_id": null, "subject": null, "start_on": "2026-11-17", "start_value": 1310000,
+         "target_value": 2500000, "due_on": "2027-10-31", "status": "active", "ended_on": null, "note": null,
+         "days_left": 348, "moved_by": "money",
+         "standing": {"on": "2026-10-31", "current": 1240000, "progress": 0, "pace_value": 1354454.02,
+                      "ahead_by": -114454.02, "needed_per_week": 27000, "pace_per_week": 23936.78, "reached": false},
+         "changes": []}
+        """
+    }
+
+    func home(goals: [String], netWorth: String = reading) throws -> HomeSnapshot {
+        let json = Fixture.homeWithGoals(goals).replacingOccurrences(
+            of: "\"goals\": [", with: "\"net_worth\": \(netWorth), \"goals\": [")
+        return try JSONDecoder.lyfe.decode(HomeSnapshot.self, from: Data(json.utf8))
+    }
+
+    @Test func aNetWorthGoalDecodesWithTheMonthEndItReads() throws {
+        let home = try home(goals: [Self.worthGoal()])
+        let goals = try #require(home.goals)
+        let goal = try #require(goals.goals.first)
+        #expect(goal.reading == .netWorth)
+        #expect(goal.standing?.on == CalendarDay(year: 2026, month: 10, day: 31))
+        #expect(goals.netWorth?.worthMinor == 1_310_000)
+        #expect(goals.netWorth?.keptMinor == 150_000)
+        // A goal from a backend with a reading this app does not know is
+        // left out, and Home still reads.
+        let newer = try self.home(goals: [Fixture.goal(1), Fixture.goal(2, reading: "stars_counted")])
+        #expect(newer.goals?.goals.map(\.title) == ["Goal 1"])
+        // Before any balance was kept there is no reading.
+        #expect(try self.home(goals: [], netWorth: "null").goals?.netWorth == nil)
+    }
+
+    @Test func netWorthIsShownAndTypedAsWholeAmounts() throws {
+        #expect(GoalText.figure(1_310_000, .netWorth, weightUnit: "kg") == "13,100")
+        #expect(GoalText.bare(-250_049, .netWorth, weightUnit: "kg") == "−2,500")
+        #expect(GoalText.unit(.netWorth, weightUnit: "kg", currency: "CAD") == "CAD")
+        #expect(GoalText.parse("25,000", .netWorth, weightUnit: "kg") == 2_500_000)
+        #expect(GoalText.parse(" 1 000 000 ", .netWorth, weightUnit: "kg") == 100_000_000)
+        #expect(GoalText.parse("−5000", .netWorth, weightUnit: "kg") == -500_000)
+        #expect(GoalText.parse("0", .netWorth, weightUnit: "kg") == 0)
+        #expect(GoalText.parse("lots", .netWorth, weightUnit: "kg") == nil)
+
+        let goal = try JSONDecoder.lyfe.decode(Goal.self, from: Data(Self.worthGoal().utf8))
+        #expect(GoalText.aim(goal, weightUnit: "kg") == "25,000 by 31 Oct 2027")
+        #expect(GoalText.pace(goal, weightUnit: "kg") == "1,145 behind pace")
+        // It moves a month at a time, so what is needed is said a month.
+        #expect(GoalText.needed(goal, weightUnit: "kg") == "1,174 a month from now · the line asks 1,041")
+    }
+
+    @Test func whatWasKeptIsSetBesideHowItMoved() throws {
+        let reading = try JSONDecoder.lyfe.decode(NetWorthReading.self, from: Data(Self.reading.utf8))
+        let goal = try JSONDecoder.lyfe.decode(Goal.self, from: Data(Self.worthGoal().utf8))
+        #expect(GoalText.movedBy(goal, home: nil, worth: reading) == "Moved by what is kept · 1,500 kept in October")
+        #expect(GoalText.movedBy(goal, home: nil) == "Moved by what is kept")
+        #expect(GoalText.readOn(reading) == "CAD · end of October")
+        #expect(GoalText.overTheMonth(reading)?.left == "Over October")
+        #expect(GoalText.overTheMonth(reading)?.right == "+1,800 · kept +1,500 · the rest +300")
+
+        var lost = reading
+        lost.changeMinor = -70_000
+        lost.keptMinor = -90_000
+        #expect(GoalText.overTheMonth(lost)?.right == "−700 · kept −900 · the rest +200")
+        lost.changeMinor = nil
+        #expect(GoalText.overTheMonth(lost)?.right == "kept −900")
+
+        // Before a month has ended it reads the first day kept, and has no month to tell.
+        let first = NetWorthReading(
+            currency: "CAD", on: CalendarDay(year: 2026, month: 11, day: 24), worthMinor: 300_000, changeMinor: nil,
+            keptMinor: nil)
+        #expect(GoalText.readOn(first) == "CAD · first kept 24 NOV")
+        #expect(GoalText.overTheMonth(first) == nil)
+        #expect(GoalText.movedBy(goal, home: nil, worth: first) == "Moved by what is kept")
+        #expect(GoalText.nextReading(today: CalendarDay(year: 2026, month: 11, day: 25)) == "30 Nov 2026")
+        #expect(GoalText.nextReading(today: CalendarDay(year: 2026, month: 12, day: 31)) == "31 Dec 2026")
+        #expect(GoalText.nextReading(today: CalendarDay(year: 2028, month: 2, day: 1)) == "29 Feb 2028")
+    }
+
+    @Test func theEditorOffersNetWorthOnceABalanceIsKept() throws {
+        #expect(GoalEditorView.now(.netWorth, home: nil, weightUnit: "kg") == nil)
+        let home = try home(goals: [])
+        #expect(GoalEditorView.now(.netWorth, home: home, weightUnit: "kg") == "13,100 CAD on 31 Oct 2026")
+    }
+}

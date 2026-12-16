@@ -4,26 +4,77 @@
 //! `routines::exam`.
 
 use super::*;
+use crate::money::ledger::{self, Month};
+use crate::money::worth;
 use crate::routines::exam::{self, Exam, Outcome, Practice, Sitting};
-use crate::routines::goals::{self, Change, Goal, GoalsView, Reading, Readings, Status};
+use crate::routines::goals::{self, Change, Goal, GoalsView, Reading, Readings, Status, WorthReading};
 use crate::routines::weight;
 
+/// What lyfe reads now for every goal, kept so a borrow of it can be lent.
+struct Read {
+    weight_g: Option<f64>,
+    body_fat: Option<f64>,
+    best_hold_s: Option<f64>,
+    study: Vec<study::Session>,
+    net_worth: Option<WorthReading>,
+}
+
+impl Read {
+    fn readings(&self) -> Readings<'_> {
+        Readings {
+            weight_g: self.weight_g,
+            body_fat: self.body_fat,
+            best_hold_s: self.best_hold_s,
+            study: &self.study,
+            net_worth: self.net_worth.as_ref(),
+        }
+    }
+}
+
 /// What lyfe reads now for every goal, and the study sessions behind it.
-async fn readings(state: &AppState, today: NaiveDate) -> Result<(Option<f64>, Option<f64>, Option<f64>, Vec<study::Session>), ApiError> {
+async fn readings(state: &AppState, today: NaiveDate) -> Result<Read, ApiError> {
     let weigh_ins = db::weigh_ins(&state.pool, state.timezone).await?;
     let weight_g = weight::average_on(&weight::daily(&weigh_ins), today).map(|(grams, _)| grams);
     let body_fat = db::latest_body_fat(&mut *state.pool.acquire().await?, today).await?;
     let best_hold_s = breath::best_ever_ms(&db::breath_sessions(&state.pool, state.timezone).await?)
         .map(|ms| f64::from(ms) / 1000.0);
     let study = db::study_sessions(&state.pool, state.timezone).await?;
-    Ok((weight_g, body_fat, best_hold_s, study))
+    let net_worth = net_worth(state, today).await?;
+    Ok(Read { weight_g, body_fat, best_hold_s, study, net_worth })
+}
+
+/// Net worth on the last day of the month last ended, and what was kept
+/// over that month where lyfe holds it whole. Missing while no balance has
+/// been kept.
+async fn net_worth(state: &AppState, today: NaiveDate) -> Result<Option<WorthReading>, ApiError> {
+    let balances = db::money_balances(&state.pool).await?;
+    if balances.is_empty() {
+        return Ok(None);
+    }
+    let accounts = db::money_accounts(&state.pool).await?;
+    let currency = super::money::home_currency(state, &accounts);
+    let listed = accounts.iter().map(|account| account.id).collect();
+    let Some(end) = worth::month_end(&balances, &listed, &currency, today) else {
+        return Ok(None);
+    };
+    // Only a month's last day closes a month whose keeping can be told.
+    let month = Month::containing(end.on);
+    let whole = end.on == month.last_day() && db::money_first_day(&state.pool).await?.is_some_and(|first| first <= month.first_day());
+    let kept_minor = if whole {
+        let entries = db::money_entries_between(&state.pool, month.first_day(), month.last_day()).await?;
+        let flow = ledger::flows(&entries, &currency).get(&month).copied().unwrap_or_default();
+        Some(flow.income_minor - flow.spent_minor)
+    } else {
+        None
+    };
+    Ok(Some(WorthReading { currency, end, kept_minor }))
 }
 
 /// Every goal as the apps show it, as of `today`.
 pub(super) async fn snapshot(state: &AppState, today: NaiveDate) -> Result<GoalsView, ApiError> {
-    let (weight_g, body_fat, best_hold_s, study) = readings(state, today).await?;
+    let read = readings(state, today).await?;
     let all = db::goals(&mut *state.pool.acquire().await?).await?;
-    Ok(goals::view(&all, &Readings { weight_g, body_fat, best_hold_s, study: &study }, today))
+    Ok(goals::view(&all, &read.readings(), today))
 }
 
 #[derive(Deserialize)]
@@ -35,8 +86,9 @@ pub(super) struct GoalRequest {
     reading: Option<String>,
     /// For a study goal, the subject by name; none for every subject.
     subject: Option<String>,
-    /// In the reading's own unit: seconds, grams, percent or minutes. An
-    /// exam's is its pass mark, given with the exam.
+    /// In the reading's own unit: seconds, grams, percent, minutes, or
+    /// minor units of money's currency. An exam's is its pass mark, given
+    /// with the exam.
     target_value: Option<f64>,
     /// For an exam, the day it is sat.
     due_on: NaiveDate,
@@ -100,6 +152,7 @@ fn named(reading: Reading, subject: Option<&str>) -> String {
         (Reading::BodyFat, _) => "Body fat".into(),
         (Reading::StudyMinutes, Some(subject)) => format!("Study · {subject}"),
         (Reading::StudyMinutes, None) => "Study".into(),
+        (Reading::NetWorth, _) => "Net worth".into(),
         (Reading::Exam, _) => "Exam".into(),
     }
 }
@@ -129,8 +182,8 @@ pub(super) async fn set(
         None => None,
     };
 
-    let (weight_g, body_fat, best_hold_s, study) = readings(&state, today).await?;
-    let readings = Readings { weight_g, body_fat, best_hold_s, study: &study };
+    let read = readings(&state, today).await?;
+    let readings = read.readings();
     let mut tx = state.pool.begin().await?;
     db::lock_goals(&mut tx).await?;
     let existing = db::goals(&mut tx).await?.into_iter().find(|goal| goal.id == id);
@@ -175,7 +228,7 @@ pub(super) async fn set(
                 .reading
                 .as_deref()
                 .and_then(Reading::parse)
-                .ok_or(ApiError::BadRequest("reading is breath_hold, weight, body_fat, study_minutes or exam"))?;
+                .ok_or(ApiError::BadRequest("reading is breath_hold, weight, body_fat, study_minutes, net_worth or exam"))?;
             let subject = match (reading, request.subject.as_deref()) {
                 (Reading::StudyMinutes | Reading::Exam, Some(name)) => {
                     let name = study::subject_name(name).ok_or(ApiError::BadRequest("a subject is 1 to 60 characters"))?;
